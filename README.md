@@ -9,7 +9,8 @@
 ## Tableau 看板
 
 主图展示每月去重公告数。同一链接即使对应多个标包或明细行，在同一个月也只计为一条公告。
-<img width="480" height="577" alt="功率器件相关中标市场考察_edit" src="https://github.com/user-attachments/assets/37b5587e-57a9-48f7-b4a9-3d0eb94ecb6e" />
+<img width="1122" height="584" alt="功率器件相关中标市场考察_edit" src="https://github.com/user-attachments/assets/f4aaa37a-0fe3-48f2-92fe-fb34a19695b4" />
+
 
 ## 数据与方法
 
