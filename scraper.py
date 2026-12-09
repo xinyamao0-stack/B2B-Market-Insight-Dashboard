@@ -5,11 +5,9 @@ Target: Winning bid announcements related to power devices / semiconductors
 
 from selenium import webdriver
 from selenium.webdriver.chrome.options import Options
-from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
-from webdriver_manager.chrome import ChromeDriverManager
 from urllib.parse import quote
 import pandas as pd
 import time
@@ -43,22 +41,8 @@ ERROR_LOG = "error_log.txt"
 def create_driver():
     options = Options()
     options.add_argument("--start-maximized")
-    options.add_argument("--disable-blink-features=AutomationControlled")
-    options.add_experimental_option("excludeSwitches", ["enable-automation"])
-    options.add_experimental_option("useAutomationExtension", False)
-    options.add_argument("--disable-gpu")
-    options.add_argument("--no-sandbox")
-    options.add_argument(
-        "user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36"
-    )
-
-    service = Service(ChromeDriverManager().install())
-    driver = webdriver.Chrome(service=service, options=options)
-    driver.execute_cdp_cmd(
-        "Page.addScriptToEvaluateOnNewDocument",
-        {"source": "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"}
-    )
+    # Use Selenium built-in driver management (verified in your notebook).
+    driver = webdriver.Chrome(options=options)
     return driver
 
 
@@ -80,14 +64,12 @@ def should_exclude(title):
 
 
 def is_result_announcement(title):
-    title_lower = title.lower()
-    if any(k in title_lower for k in ["候选人", "中标候选人"]):
+    if any(word in title for word in ("候选人", "更正", "废标", "终止")):
         return False
-    if any(k in title_lower for k in ["成交", "中标结果", "结果公告", "中标（成交）"]):
-        return True
-    if title.endswith("中标公告") and "结果" not in title:
-        return False
-    return True
+    return any(word in title for word in (
+        "中标公告", "成交公告", "中标结果", "成交结果", "中标（成交）",
+        "中标(成交)",
+    ))
 
 
 def extract_list_page(driver):
@@ -183,18 +165,12 @@ def extract_from_text(page_text):
         r"中标\(成交\)金额[：:]\s*([^\n\r]+)",
         r"成交金额[：:]\s*([^\n\r]+)",
         r"中标金额[：:]\s*([^\n\r]+)",
-        r"报价[：:]\s*([^\n\r]+)",
-        r"总价[：:]\s*([^\n\r]+)",
-        r"合价[：:]\s*([^\n\r]+)",
-        r"投标报价[：:]\s*([^\n\r]+)",
-        r"金额[：:]\s*([¥￥]?\s*[\d,]+\.?\d*\s*[万元]?)",
     ]
     for p in amount_patterns:
         m = re.search(p, page_text)
         if m:
             raw = extract_raw_amount(m.group(1))
-            num_match = re.search(r"(\d+\.?\d*)", raw.replace(",", ""))
-            if num_match and float(num_match.group(1)) >= 100:
+            if raw:
                 info["中标金额"] = raw
                 break
 
@@ -223,6 +199,8 @@ def extract_detail_page(driver, url, title):
         "中标供应商名称": "",
         "中标供应商地址": "",
         "中标金额": "",
+        "公告总中标金额": "",
+        "明细行号": "",
         "标的物名称": "",
         "品牌": "",
         "规格型号": "",
@@ -240,6 +218,10 @@ def extract_detail_page(driver, url, title):
         page_text = driver.find_element(By.TAG_NAME, "body").text
 
         text_info = extract_from_text(page_text)
+        # Only an explicitly labelled total is safe to aggregate by announcement.
+        total = re.search(r"总(?:中标|成交|中标[（(]成交[）)])金额[：:]\s*([^\n\r]+)", page_text)
+        if total:
+            base["公告总中标金额"] = extract_raw_amount(total.group(1))
         base.update({k: v for k, v in text_info.items() if v})
 
         try:
@@ -249,8 +231,10 @@ def extract_detail_page(driver, url, title):
             for table in tables:
                 col_str = " ".join([str(c) for c in table.columns])
                 if any(k in col_str for k in ["货物名称", "名称", "型号", "品牌", "单价", "供应商名称", "金额"]):
-                    for _, row in table.iterrows():
+                    for row_number, (_, row) in enumerate(table.iterrows(), start=1):
                         rec = base.copy()
+                        rec["明细行号"] = row_number
+                        rec["中标金额"] = ""
                         for col in table.columns:
                             col_name = str(col)
                             val = str(row[col]) if pd.notna(row[col]) else ""
@@ -265,15 +249,12 @@ def extract_detail_page(driver, url, title):
                                 rec["数量"] = val
                             elif "单价" in col_name:
                                 rec["单价"] = extract_raw_amount(val)
-                            elif "供应商名称" in col_name and val and not rec["中标供应商名称"]:
+                            elif "供应商名称" in col_name and val:
                                 rec["中标供应商名称"] = val
                             elif "地址" in col_name and val and not rec["中标供应商地址"]:
                                 rec["中标供应商地址"] = val
-                            elif ("金额" in col_name or "合价" in col_name or "报价" in col_name) and val:
-                                raw = extract_raw_amount(val)
-                                num_match = re.search(r"(\d+\.?\d*)", raw.replace(",", ""))
-                                if num_match and float(num_match.group(1)) >= 100:
-                                    rec["中标金额"] = raw
+                            elif any(label in col_name for label in ("中标金额", "成交金额", "中标（成交）金额")) and val:
+                                rec["中标金额"] = extract_raw_amount(val)
 
                         if rec["标的物名称"] or rec["中标供应商名称"] or rec["中标金额"]:
                             records.append(rec)
@@ -304,7 +285,7 @@ def append_to_csv(records, file_path):
     file_exists = os.path.exists(file_path)
     fieldnames = [
         "搜索关键词", "项目名称", "项目编号", "中标供应商名称", "中标供应商地址",
-        "中标金额", "标的物名称", "品牌", "规格型号", "数量", "单价",
+        "中标金额", "公告总中标金额", "明细行号", "标的物名称", "品牌", "规格型号", "数量", "单价",
         "发布时间", "采购人", "代理机构", "链接"
     ]
     with open(file_path, mode="a", newline="", encoding="utf-8-sig") as f:
@@ -317,7 +298,8 @@ def append_to_csv(records, file_path):
 
 def main():
     driver = create_driver()
-    seen_links = set()
+    detail_cache = {}
+    seen_keyword_links = set()
     total_count = 0
 
     try:
@@ -347,13 +329,21 @@ def main():
 
                     if should_exclude(title) or not is_result_announcement(title):
                         continue
-                    if link in seen_links:
+                    key = (keyword, link)
+                    if key in seen_keyword_links:
                         continue
-                    seen_links.add(link)
 
                     print(f"    [{idx}] Extracting: {title[:42]}...")
-                    detail_records = extract_detail_page(driver, link, title)
+                    if link not in detail_cache:
+                        list_tab = driver.current_window_handle
+                        driver.switch_to.new_window("tab")
+                        try:
+                            detail_cache[link] = extract_detail_page(driver, link, title)
+                        finally:
+                            driver.close()
+                            driver.switch_to.window(list_tab)
 
+                    detail_records = [record.copy() for record in detail_cache[link]]
                     for rec in detail_records:
                         rec["搜索关键词"] = keyword
                         rec["发布时间"] = item.get("发布时间", "")
@@ -369,6 +359,7 @@ def main():
                             print(f"      OK | Amount: {amount or 'N/A'} | Supplier: {(company or 'N/A')[:22]}")
 
                     append_to_csv(detail_records, CSV_FILE)
+                    seen_keyword_links.add(key)
                     total_count += len(detail_records)
                     time.sleep(random.uniform(1.8, 3.5))
 
